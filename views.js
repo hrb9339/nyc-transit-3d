@@ -27,6 +27,17 @@ const Views = (() => {
     { max: 80000, color: "#fde68a", label: "40,000–80,000" },
     { max: Infinity, color: "#fffbeb", label: "80,000+" },
   ];
+  // gap_score = percentile_rank(daytime-population density) x (walk distance beyond 800 m),
+  // from scripts/transit_gap_score.py. 0 means within walking distance of a station already,
+  // regardless of population -- see that script's docstring for why it's a product, not a sum.
+  const GAP_BANDS = [
+    { max: 0, color: "#1a9850", label: "no gap (within walk distance)" },
+    { max: 200, color: "#a6d96a", label: "low" },
+    { max: 500, color: "#fee08b", label: "moderate" },
+    { max: 1000, color: "#f46d43", label: "high" },
+    { max: 2000, color: "#d73027", label: "severe" },
+    { max: Infinity, color: "#7f0000", label: "most severe" },
+  ];
   const PEOPLE = {
     residents: { label: "Residents", what: "Residents (where people live)", src: "2020 Census blocks" },
     workers: { label: "Workers", what: "Jobs (where people work)", src: "LODES 2021, by workplace" },
@@ -46,6 +57,7 @@ const Views = (() => {
   let current = "city";
   let ntlMeta = null;   // null until loaded; false if not generated yet
   let hasHexNtl = false;
+  let hasGapScore = false;   // false until data/model/results/transit_gap_score.csv loads
   const stats = {};     // per view: { median, shares: [fraction of cells per band] }
 
   const CITY_LAYERS = ["buildings-3d"];
@@ -54,6 +66,7 @@ const Views = (() => {
   const DIST_LAYERS = ["dist-fill", "dist-line"];
   const WALK_LAYERS = ["walk-fill", "walk-line"];
   const POP_LAYERS = ["pop-fill", "pop-line"];
+  const GAP_LAYERS = ["gap-fill", "gap-line"];
   const SCHOOL_LAYERS = ["school-dots"];
 
   // ---------- Data ----------
@@ -80,23 +93,31 @@ const Views = (() => {
     }, "subway-glow");
   }
 
-  // Feature tables start with '#' comment lines (sources, column meanings), then plain CSV.
-  async function loadFeatureCsv(name) {
+  // Feature/result tables start with '#' comment lines (sources, column meanings) or a plain
+  // header, then CSV, keyed by their first column (hex_id in every table used here). Non-numeric
+  // cells (e.g. borough names) are kept as strings; blanks become null.
+  async function loadCsv(path) {
     try {
-      const r = await fetch(`data/features/${name}.csv`, { cache: "no-store" });
+      const r = await fetch(path, { cache: "no-store" });
       if (!r.ok) throw new Error(r.status);
       const lines = (await r.text()).split(/\r?\n/).filter((l) => l && !l.startsWith("#"));
       const cols = lines[0].split(",");
       const rows = new Map();
       for (const line of lines.slice(1)) {
         const vals = line.split(",");
-        rows.set(vals[0], Object.fromEntries(cols.map((c, i) => [c, vals[i] === "" ? null : +vals[i]])));
+        rows.set(vals[0], Object.fromEntries(cols.map((c, i) => {
+          const v = vals[i];
+          return [c, v === "" ? null : (Number.isNaN(+v) ? v : +v)];
+        })));
       }
       return rows;
     } catch {
       return new Map();
     }
   }
+
+  const loadFeatureCsv = (name) => loadCsv(`data/features/${name}.csv`);
+  const loadResultCsv = (name) => loadCsv(`data/model/results/${name}.csv`);
 
   function bandStats(values, bands) {
     const v = values.filter((x) => x != null && !Number.isNaN(x)).sort((a, b) => a - b);
@@ -177,19 +198,22 @@ const Views = (() => {
   }
 
   async function loadHexes() {
-    const [gridData, demo, walk, stud] = await Promise.all([
+    const [gridData, demo, walk, stud, gap] = await Promise.all([
       fetch("data/hexgrid.geojson", { cache: "no-store" }).then((r) => r.json()),
       loadFeatureCsv("demographics"),
       loadFeatureCsv("walk"),
       loadFeatureCsv("students"),
+      loadResultCsv("transit_gap_score"),
     ]);
     grid = gridData;
     hasHexNtl = grid.features.some((f) => f.properties.ntl_mean != null);
+    hasGapScore = gap.size > 0;
     for (const f of grid.features) {
       const p = f.properties;
       const d = demo.get(p.hex_id) || {};
       const w = walk.get(p.hex_id) || {};
       const s = stud.get(p.hex_id) || {};
+      const g = gap.get(p.hex_id) || {};
       p.population = d.population ?? null;
       p.jobs = d.jobs ?? null;
       p.pop_density = d.pop_density ?? null;
@@ -197,12 +221,19 @@ const Views = (() => {
       p.students_college = s.students_college ?? null;
       p.walk_m = w.walk_to_entrance_m ?? null;
       p.walk_capped = w.walk_capped ?? 0;
+      p.gap_score = g.gap_score ?? null;
+      p.gap_rank = g.rank ?? null;
+      p.pop_day = g.pop_day ?? null;
     }
     map.addSource("hexgrid", { type: "geojson", data: grid });
 
     const props = grid.features.map((f) => f.properties);
     stats.distance = bandStats(props.map((p) => p.nearest_station_m), DIST_BANDS);
     stats.walk = bandStats(props.map((p) => p.walk_m), DIST_BANDS);
+    if (hasGapScore) {
+      stats.gap = bandStats(props.map((p) => p.gap_score), GAP_BANDS);
+      stats.gap.eligible = props.filter((p) => p.gap_score != null).length;
+    }
     updatePeople();
 
     // Night lights on a log scale (radiance spans ~1 to 300+), else station count.
@@ -230,6 +261,7 @@ const Views = (() => {
       ["dist", "nearest_station_m", DIST_BANDS],
       ["walk", "walk_m", DIST_BANDS],
       ["pop", "dens", POP_BANDS],
+      ["gap", "gap_score", GAP_BANDS],
     ]) {
       map.addLayer({
         id: `${id}-fill`, type: "fill", source: "hexgrid",
@@ -269,6 +301,14 @@ const Views = (() => {
         rows.push(["Sum of lights", `${(+p.ntl_sum).toFixed(0)}`]);
         rows.push(["Lit / bright pixels", `${(+p.lit_pixels).toFixed(1)} / ${(+p.bright_pixels).toFixed(1)} of ${(+p.pixels).toFixed(1)}`]);
       }
+      if (p.gap_score != null) {
+        // (daytime population is already shown above via the "Daytime (a = ...)" row -- same number,
+        // computed independently by scripts/transit_gap_score.py, which is a nice cross-check but no
+        // reason to show it twice)
+        rows.push(["Transit gap score", `${(+p.gap_score).toFixed(0)} (rank ${Math.round(p.gap_rank)} of ${stats.gap.eligible})`]);
+      } else if (hasGapScore && p.population != null) {
+        rows.push(["Transit gap score", "not scored (park, airport, cemetery or mostly unbuildable land)"]);
+      }
       const wrap = document.createElement("div");
       wrap.innerHTML = `<div class="popup-title"></div><table class="popup-table"></table>`;
       wrap.querySelector(".popup-title").textContent = `Hexagon ${p.hex_id}`;
@@ -280,7 +320,7 @@ const Views = (() => {
       }
       popup.setLngLat(e.lngLat).setDOMContent(wrap).addTo(map);
     };
-    for (const layer of ["hex-fill", "dist-fill", "walk-fill", "pop-fill"]) {
+    for (const layer of ["hex-fill", "dist-fill", "walk-fill", "pop-fill", "gap-fill"]) {
       map.on("mousemove", layer, showPopup);
       map.on("mouseleave", layer, () => popup.remove());
     }
@@ -297,6 +337,10 @@ const Views = (() => {
       legend(`<b>Night-light data not generated yet.</b><br>Run <code>python scripts/gee_ntl.py --project YOUR-ID</code> after signing in to Earth Engine.`);
       return;
     }
+    if (name === "gap" && !hasGapScore) {
+      legend(`<b>Transit gap score not generated yet.</b><br>Run <code>python scripts/transit_gap_score.py</code>.`);
+      return;
+    }
     current = name;
     document.querySelectorAll("#views-mode button").forEach((b) => b.classList.toggle("active", b.dataset.view === name));
 
@@ -306,11 +350,12 @@ const Views = (() => {
     show(DIST_LAYERS, name === "distance");
     show(WALK_LAYERS, name === "walk");
     show(POP_LAYERS, name === "population");
+    show(GAP_LAYERS, name === "gap");
     show(SCHOOL_LAYERS, name === "population" && people.mode === "students");
     Ridership.show(name);
 
     // Let the lights, the banded colors or the ridership circles read as the main picture.
-    const muted = ["night", "distance", "walk", "population", "ridership"].includes(name);
+    const muted = ["night", "distance", "walk", "population", "gap", "ridership"].includes(name);
     map.setPaintProperty("subway-lines", "line-opacity", muted ? 0.35 : 1);
     map.setPaintProperty("subway-glow", "line-opacity", muted ? 0 : 0.35);
 
@@ -324,7 +369,8 @@ const Views = (() => {
         Ridership.renderLegend(document.getElementById("legend"));
         return;
       }
-      legend({ night: nightLegend, hex: hexLegend, distance: distanceLegend, walk: walkLegend, population: populationLegend }[name]());
+      legend({ night: nightLegend, hex: hexLegend, distance: distanceLegend, walk: walkLegend,
+               population: populationLegend, gap: gapLegend }[name]());
       if (name === "population") bindPopulationLegend();
     }
   }
@@ -412,6 +458,17 @@ const Views = (() => {
         el.querySelector("[data-pop-body]").innerHTML = populationBody();
       };
     }
+  }
+
+  function gapLegend() {
+    const s = stats.gap;
+    if (s.median == null) return `<b>Transit gap score not found.</b><br>Run <code>python scripts/transit_gap_score.py</code>.`;
+    return `<div class="legend-title">Transit gap score</div>
+      ${bandRows(GAP_BANDS, s)}
+      <div class="legend-note">gap_score = percentile rank of daytime-population density x walk distance
+        beyond 800 m · median ${Math.round(s.median).toLocaleString()} · ${s.eligible} of ${grid.features.length}
+        hexagons scored (parks, airports, cemeteries and mostly-unbuildable land excluded) ·
+        scripts/transit_gap_score.py</div>`;
   }
 
   function hexLegend() {

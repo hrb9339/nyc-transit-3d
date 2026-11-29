@@ -34,9 +34,10 @@ The feeds don't include GPS. They give each train's upcoming stops and predicted
 
 ## Hex grid and night-time light
 
-Use **View** in the side panel to switch between **3D city**, **Night lights** (top-down satellite view), **Hex grid**, **Station distance** (each hexagon colored by straight-line distance from its center to the nearest subway station), **Walk distance** (walking distance along streets to the nearest subway entrance, from `data/features/walk.csv`) **People** and **Ridership by hour**:
+Use **View** in the side panel to switch between **3D city**, **Night lights** (top-down satellite view), **Hex grid**, **Station distance** (each hexagon colored by straight-line distance from its center to the nearest subway station), **Walk distance** (walking distance along streets to the nearest subway entrance, from `data/features/walk.csv`), **People**, **Transit gap** and **Ridership by hour**:
 
 - **People**: hexagons colored by people per km² of land, with a switch between **Residents** (2020 Census blocks), **Workers** (LODES jobs), **Students** (`data/features/students.csv`; zoom in to see each school, colored by type) and **Daytime**, the weekday daytime population `Pop_day = W + S + a·R` from the proposal, with a slider for `a` (the share of residents assumed to stay near home, an assumption, default 0.5). All four share one color scale so they can be compared.
+- **Transit gap**: the project's actual deliverable -- hexagons colored by `gap_score` from `scripts/transit_gap_score.py` (`data/model/results/transit_gap_score.csv`), where the most people have the least access to the subway. Parks, airports, cemeteries and mostly-unbuildable land are left uncolored (not scored). Hover a hexagon for its daytime population, walk distance and rank out of the ~1,020 scored hexagons.
 - **Ridership by hour**: a circle at each station complex whose area is its mean entries in the selected clock hour over the last 6 months (`data/ridership/hourly_web.json`). Switch weekday / Saturday / Sunday, drag the hour slider, click a bar in the citywide chart, or press **Play** to step through the day. Hover a station for its 24-hour profile. Ridership is drawn at stations rather than on hexagons because that is where it is counted (only 322 of the 1,402 hexagons have a station).
 
 **Hex grid** (`scripts/build_hexgrid.py`): 1,402 pointy-top hexagons with a 500 m circumradius (0.65 km² each), laid out in UTM 18N so all cells are the same true size. Cells are cut to the shoreline (NYC's shoreline-clipped borough boundaries) and cells that are 90%+ water are dropped, so the grid traces the five boroughs. Each records its borough, land area, the subway stations inside it (each station counted in exactly one cell) and the distance from its center to the nearest station. 322 hexagons contain a station; 1,080 don't. With ~464 m satellite pixels, each cell covers about 4 pixels, so neighbouring cells' night-light values are partly shared.
@@ -141,14 +142,36 @@ X, y, groups = train[features], train.log_weekday_riders, train.nta2020
 
 Models, each adding one thing: the mean, a 1-feature fit on people in the hexagon, ridge regression on all features, and a Random Forest without and with the student counts; then the same with the 800 m walk-area features (`_walk`) and a Random Forest with both. Neighborhood holdout is repeated over 3 shuffles and averaged. The Random Forest with the lowest held-out error scores the candidates. The script also trains without the three Second Avenue Subway stations (opened 2017) and predicts them.
 
+`python scripts/model_ridership_gbm.py` (after `model_ridership.py` -- it reuses that script's RF predictions rather than retraining) compares Gradient Boosting against the Random Forest on the same held-out stations, specifically on whether it fixes the Random Forest's under-prediction of transfer-hub stations. It doesn't: hub bias is essentially unchanged (`data/model/results/gbm_vs_rf_by_group.csv`, `gbm_summary.md`).
+
+## Transit Gap Score
+
+The proposal's actual deliverable: where do the most people need the subway and have the least access to it. This is a different question from the ridership model above (which estimates riders at a *new* station) and is computed directly from the per-hexagon feature tables, for all 1,402 hexagons, not just the 424 stations or 1,080 candidates.
+
+`python scripts/transit_gap_score.py [--threshold-m 800] [--stay-home-share 0.5]` computes, per hexagon:
+
+- `Pop_day = jobs + students + a × residents` (the daytime-population formula from the proposal, `a` = share of residents assumed to stay near home)
+- `walk_gap_m = max(0, walk_to_entrance_m - threshold_m)`: how far beyond the walkable distance
+- `gap_score = percentile_rank(Pop_day density) × walk_gap_m`
+
+It's a product, not a sum, because the proposal's own spec is conjunctive ("many people **and** far from a station"): an earlier additive (summed z-score) version ranked Times Square -- 9 to 150 m from a subway entrance -- as the #1 gap, because its enormous daytime population swamped the distance term. The product can't do that: a hexagon within the walkable threshold scores exactly 0 regardless of population. Writes `data/model/results/transit_gap_score.csv` (ranked) and `transit_gap_summary.md`, including the Midtown/Lower Manhattan sanity check the proposal calls for directly.
+
+`python scripts/gap_score_sensitivity.py [--thresholds 400 800]` answers the proposal's other explicit question: how much of the ranking survives changing what counts as walkable. Spearman rank correlation and top-20/50/100 overlap between the two thresholds, written to `data/model/results/gap_score_sensitivity.csv`/`.md`.
+
+`python scripts/gap_score_distance_metric.py` answers the proposal's third explicit question: how much the ranking changes using straight-line distance instead of walking distance. The full ranking is similar (Spearman 0.957) but the top 20 much less so (60% overlap) -- the distance metric matters most exactly where it matters for prioritizing. It also surfaces a real data limitation: `walk_to_entrance_m` is capped at 5,000 m, so 13% of eligible hexagons (and two-thirds of the walking-based top 50) can't be told apart by distance at all under that metric. Written to `data/model/results/gap_score_distance_metric.csv`/`.md`.
+
+The **Transit gap** view in the map (`views.js`, `data/model/results/transit_gap_score.csv`) shows the result as a choropleth.
+
 ## Files
 
 - `index.html`, `style.css`, `app.js`: the frontend
 - `realtime.js`: live train feed parsing, positioning and animation
-- `views.js`: 3D city / night lights / hex grid / station distance views and legend
+- `views.js`: 3D city / night lights / hex grid / station distance / people / transit gap views and legend
 - `ridership.js`: the ridership-by-hour view and its controls
 - `scripts/features_catchment.py`: 800 m walking-catchment features for stations and candidates (`data/model/catchment_*.csv`)
 - `scripts/model_ridership.py`: baselines vs Random Forest, neighborhood holdout, candidate ranking (`data/model/results/`)
+- `scripts/model_ridership_gbm.py`: Gradient Boosting vs Random Forest, specifically on the hub-station bias
+- `scripts/transit_gap_score.py`, `scripts/gap_score_sensitivity.py`, `scripts/gap_score_distance_metric.py`: the Transit Gap Score and its sensitivity to the walkable-distance threshold and the distance metric
 - `data/ridership/station_hourly.csv`: entries per station complex per hour (weekday / Saturday / Sunday), last 6 months; `hourly_web.json` is the same for the map
 - `scripts/build_hexgrid.py`, `scripts/gee_ntl.py`: hexagon grid and Earth Engine night-light statistics
 - `data/hexgrid.geojson` (with night-light values), `data/hexgrid_land.geojson` (land-clipped, for statistics)
